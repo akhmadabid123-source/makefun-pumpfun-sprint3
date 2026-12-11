@@ -63,7 +63,7 @@ class Mint:
     __slots__ = ("created", "flow", "buyers", "bq", "sq", "peak_rq", "complete",
                  "lane", "entry_slot", "entry_rq", "entry_peak", "peak_held",
                  "peak_val", "banked", "entries", "cooldown_until", "bought",
-                 "last_add_rq", "exiting", "probe", "off_q", "off_t", "rec_rq")
+                 "last_add_rq", "exiting", "probe", "off_q", "off_t", "rec_rq", "cost_cum")
 
     def __init__(self, slot):
         self.created = slot
@@ -89,6 +89,7 @@ class Mint:
         self.off_q = 0.0   # own net quote flow into the curve, SOL
         self.off_t = 0.0   # own net tokens out of the curve
         self.rec_rq = 0.0  # recorded real reserve, SOL (no own impact)
+        self.cost_cum = 0.0
 
 
 mints = {}
@@ -150,6 +151,7 @@ def on_batch(state, batch):
         t = float(int(f["token_amount"]))
         if f["side"] == "buy":
             d.bought += q
+            d.cost_cum += q
             d.off_q += q / (1 + FEE)
             d.off_t += t
         else:
@@ -181,7 +183,8 @@ def on_batch(state, batch):
             is_buy = bool(e["is_buy"])
             if rq > d.peak_rq:
                 d.peak_rq = rq
-            d.flow.append((slot, is_buy, q, e["user"]))
+            price = int(e["virtual_quote_reserves"]) / max(int(e["virtual_token_reserves"]), 1)
+            d.flow.append((slot, is_buy, q, e["user"], price))
             if is_buy:
                 d.buyers[e["user"]] += 1
                 d.bq += q
@@ -195,7 +198,7 @@ def on_batch(state, batch):
     for mint in touched:
         d = mints[mint]
         while d.flow and d.flow[0][0] < slot - WIN:
-            s, b, q, u = d.flow.popleft()
+            s, b, q, u, pr = d.flow.popleft()
             if b:
                 d.bq -= q
                 d.buyers[u] -= 1
@@ -242,7 +245,7 @@ def on_batch(state, batch):
         val = pos_value(state, mint)
         if val > d.peak_val:
             d.peak_val = val
-        cost = pos.cost_lamports / SOL
+        cost = d.cost_cum
         exit_all = False
         if d.lane == "dip" and cost > 0 and val >= cost * (1 + DIP_TP):
             exit_all = True
@@ -306,7 +309,7 @@ def on_batch(state, batch):
             continue
         rec_rq = d.rec_rq
         bq, sq = d.bq, d.sq
-        rnet = sum(q if b else -q for s, b, q, u in d.flow if s > slot - RECENT)
+        rnet = sum(q if b else -q for s, b, q, u, pr in d.flow if s > slot - RECENT)
         is_dip = (DIP_LO <= rec_rq <= DIP_HI and d.peak_rq >= DIP_PEAK
                   and rec_rq <= d.peak_rq * (1 - DIP_FRAC)
                   and bq + sq >= DIP_VOL and len(d.buyers) >= DIP_BUYERS)
@@ -316,6 +319,11 @@ def on_batch(state, batch):
         if is_late:
             cands.append((40 + rnet, mint, "late"))
             continue
+        if d.flow:
+            p0 = d.flow[0][4]
+            pnow = d.flow[-1][4]
+            if p0 > 0 and pnow / p0 - 1 > 1.5:
+                continue
         if is_dip:
             cands.append((50 + bq + sq, mint, "dip"))
             continue
@@ -359,6 +367,7 @@ def on_batch(state, batch):
         d.peak_val = 0.0
         d.banked = False
         d.bought = 0.0
+        d.cost_cum = 0.0
         d.last_add_rq = rec_rq
         d.lane = lane
         d.probe = False
@@ -381,7 +390,10 @@ def on_batch(state, batch):
                 d.entry_rq = rec_rq
                 d.peak_held = rec_rq
                 d.bought = 0.0
-            break
+                d.cost_cum = 0.0
+                npos += 1
+                if npos >= 5:
+                    break
 
     return orders[:max_orders]
 
