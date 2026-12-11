@@ -63,7 +63,7 @@ class Mint:
     __slots__ = ("created", "flow", "buyers", "bq", "sq", "peak_rq", "complete",
                  "lane", "entry_slot", "entry_rq", "entry_peak", "peak_held",
                  "peak_val", "banked", "entries", "cooldown_until", "bought",
-                 "last_add_rq", "exiting", "probe", "off_q", "off_t")
+                 "last_add_rq", "exiting", "probe", "off_q", "off_t", "rec_rq")
 
     def __init__(self, slot):
         self.created = slot
@@ -88,6 +88,7 @@ class Mint:
         self.probe = False
         self.off_q = 0.0   # own net quote flow into the curve, SOL
         self.off_t = 0.0   # own net tokens out of the curve
+        self.rec_rq = 0.0  # recorded real reserve, SOL (no own impact)
 
 
 mints = {}
@@ -175,6 +176,7 @@ def on_batch(state, batch):
             d.created = slot
         elif kind == "TradeEvent":
             rq = int(e["real_quote_reserves"]) / SOL
+            d.rec_rq = rq
             q = int(e["quote_amount"]) / SOL
             is_buy = bool(e["is_buy"])
             if rq > d.peak_rq:
@@ -234,7 +236,7 @@ def on_batch(state, batch):
         if d.complete or d.exiting or pos is None or pos.token_amount <= 0:
             continue
         rq, _, _, _ = curve_sol(state, mint)
-        rec_rq = state.curves[mint].real_quote_reserves / SOL
+        rec_rq = d.rec_rq
         if rec_rq > d.peak_held:
             d.peak_held = rec_rq
         val = pos_value(state, mint)
@@ -302,7 +304,7 @@ def on_batch(state, batch):
         if any(p.order["side"] == "buy" and p.order["mint"] == mint
                for p in state.pending.values()):
             continue
-        rec_rq = state.curves[mint].real_quote_reserves / SOL
+        rec_rq = d.rec_rq
         bq, sq = d.bq, d.sq
         rnet = sum(q if b else -q for s, b, q, u in d.flow if s > slot - RECENT)
         is_dip = (DIP_LO <= rec_rq <= DIP_HI and d.peak_rq >= DIP_PEAK
@@ -336,7 +338,7 @@ def on_batch(state, batch):
         if npos >= caps["max_open_positions"]:
             break
         d = mints[mint]
-        rec_rq = state.curves[mint].real_quote_reserves / SOL
+        rec_rq = d.rec_rq
         cap = state.max_buy_lamports(mint) / SOL
         if lane == "dip":
             target = DIP_ALLOC * equity
@@ -366,7 +368,7 @@ def on_batch(state, batch):
             and npos <= 4 and free_cash > 0.05):
         for mint in touched:
             d = mints[mint]
-            rec_rq = state.curves[mint].real_quote_reserves / SOL
+            rec_rq = d.rec_rq
             if (mint in state.positions or d.complete or rec_rq < 3
                     or mint in roundtrips or d.bought > 0):
                 continue
